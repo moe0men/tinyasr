@@ -1,0 +1,54 @@
+name: Release TinyASR models
+
+on:
+  push:
+    tags:
+      - "models-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      SOURCE_SHA: ${{ github.sha }}
+    steps:
+      - name: Download pinned model assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          base="https://raw.githubusercontent.com/moe0men/tinyasr/${SOURCE_SHA}"
+          curl -fL --retry 3 --retry-delay 2 -o dist/en-ru-uk.tzf.gz "$base/models/en-ru-uk.tzf.gz"
+          curl -fL --retry 3 --retry-delay 2 -o dist/silero_vad.onnx.gz "$base/models/silero_vad.onnx.gz"
+          curl -fL --retry 3 --retry-delay 2 -o dist/tinypar.tpar.gz "$base/models/tinypar.tpar.gz"
+          curl -fL --retry 3 --retry-delay 2 -o dist/LICENSE "$base/LICENSE"
+          curl -fL --retry 3 --retry-delay 2 -o dist/MODELS-NOTICE.md "$base/worker/MODELS_NOTICE.md"
+          cd dist
+          sha256sum en-ru-uk.tzf.gz silero_vad.onnx.gz tinypar.tpar.gz LICENSE MODELS-NOTICE.md > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyasr-models
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          notes="Model assets downloaded from moe0men/tinyasr at commit ${SOURCE_SHA}. See MODELS-NOTICE.md and LICENSE."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* \
+              --title "TinyASR models ${tag}" \
+              --notes "$notes" \
+              --verify-tag
+          fi

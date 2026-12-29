@@ -1,0 +1,66 @@
+name: Release TinyASR worker
+
+on:
+  push:
+    tags:
+      - "worker-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          rustc --version
+          cargo --version
+
+      - name: Build worker executable
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p tinyasr-worker
+          .\target\release\tinyasr-worker.exe --help
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\tinyasr-worker.exe dist\tinyasr-worker-win32-x64.exe
+          Copy-Item LICENSE dist\LICENSE
+          Copy-Item worker\NOTICE.md dist\NOTICE.md
+          $hash = (Get-FileHash dist\tinyasr-worker-win32-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path dist\SHA256SUMS.txt -Value "$hash  tinyasr-worker-win32-x64.exe" -Encoding ascii
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyasr-worker-win32-x64
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* \
+              --title "TinyASR worker ${tag}" \
+              --notes-file worker/RELEASE_NOTES.md \
+              --verify-tag
+          fi
