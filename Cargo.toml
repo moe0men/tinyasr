@@ -12,6 +12,10 @@ readme = "README.md"
 [lib]
 crate-type = ["rlib", "staticlib"]
 
+[workspace]
+members = [".", "worker"]
+resolver = "3"
+
 [features]
 default = ["std"]
 std = []
