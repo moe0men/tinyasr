@@ -15,5 +15,6 @@ The executable was built by GitHub Actions from the tagged source commit using
 Rust 1.100.1 and the command
 `cargo build --release --locked -p tinyasr-worker`.
 
-Protocol version 1 accepts complete 16 kHz mono PCM16 WAV recordings. It does
-not stream partial transcripts yet.
+Protocol version 2 supports both complete 16 kHz mono PCM16 WAV recordings and
+live streaming of raw PCM16 chunks with TinyASR `Session` partial/commit/replace
+events.

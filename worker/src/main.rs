@@ -11,9 +11,9 @@ use std::time::Instant;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use tinyasr::{Models, Transcription};
+use tinyasr::{Event, Models, Options as AsrOptions, Session, Transcription, Word};
 
-const PROTOCOL_VERSION: u32 = 1;
+const PROTOCOL_VERSION: u32 = 2;
 const WORKER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SAMPLE_RATE_HZ: usize = 16_000;
 
@@ -31,6 +31,7 @@ struct Request {
     command: String,
     language: Option<String>,
     wav: Option<String>,
+    pcm16: Option<String>,
     beam: Option<usize>,
 }
 
@@ -66,6 +67,76 @@ struct ErrorMessage {
     message: String,
 }
 
+#[derive(Serialize)]
+struct WordMessage {
+    text: String,
+    start: f32,
+    end: f32,
+    join: bool,
+}
+
+impl From<&Word> for WordMessage {
+    fn from(word: &Word) -> Self {
+        Self {
+            text: word.text.clone(),
+            start: word.start,
+            end: word.end,
+            join: word.join,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum StreamEvent {
+    Commit {
+        words: Vec<WordMessage>,
+    },
+    Replace {
+        words: Vec<WordMessage>,
+    },
+    Partial {
+        open: Vec<WordMessage>,
+        tail: Vec<WordMessage>,
+    },
+    Eou {
+        at: f32,
+        p: f32,
+    },
+}
+
+fn words_message(words: &[Word]) -> Vec<WordMessage> {
+    words.iter().map(WordMessage::from).collect()
+}
+
+fn events_message(events: Vec<Event>) -> Vec<StreamEvent> {
+    events
+        .into_iter()
+        .map(|event| match event {
+            Event::Commit(words) => StreamEvent::Commit {
+                words: words_message(&words),
+            },
+            Event::Replace(words) => StreamEvent::Replace {
+                words: words_message(&words),
+            },
+            Event::Partial { open, tail } => StreamEvent::Partial {
+                open: words_message(&open),
+                tail: words_message(&tail),
+            },
+            Event::Eou { at, p } => StreamEvent::Eou { at, p },
+        })
+        .collect()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EventsMessage {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: String,
+    events: Vec<StreamEvent>,
+}
+
 enum WorkerError {
     InvalidInput(String),
     Internal(String),
@@ -84,7 +155,7 @@ fn usage() -> &'static str {
     "tinyasr-worker --model <model.tzf> --vad <silero_vad.onnx> [--para <tinypar.tpar>] [--threads <n>]\n\
      \n\
      Reads UTF-8 JSON requests from stdin and writes JSON responses to stdout.\n\
-     Protocol version 1 supports transcribe and shutdown commands."
+     Protocol version 2 supports transcribe, stream_start, stream_push, stream_finish, stream_cancel and shutdown commands."
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -189,6 +260,84 @@ fn decode_wav(bytes: &[u8]) -> Result<Vec<f32>, String> {
     Ok(pcm)
 }
 
+fn decode_pcm16(encoded: &str) -> Result<Vec<f32>, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|error| format!("invalid base64 audio: {error}"))?;
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
+        return Err("stream audio must be non-empty 16-bit PCM".into());
+    }
+    Ok(bytes
+        .chunks_exact(2)
+        .map(|chunk| f32::from(i16::from_le_bytes([chunk[0], chunk[1]])) / 32768.0)
+        .collect())
+}
+
+fn request_id(request: &Request) -> Result<String, WorkerError> {
+    request
+        .id
+        .clone()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| WorkerError::InvalidInput("request requires a non-empty id".into()))
+}
+
+fn transcribe_language(request: &Request) -> Result<&str, WorkerError> {
+    request
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| WorkerError::InvalidInput("request requires a language".into()))
+}
+
+fn stream_start<'a>(
+    models: &'a Models,
+    request: &Request,
+    stream: &mut Option<Session<'a>>,
+) -> Result<Vec<StreamEvent>, WorkerError> {
+    if stream.is_some() {
+        return Err(WorkerError::InvalidInput(
+            "a streaming session is already active".into(),
+        ));
+    }
+    let language = transcribe_language(request)?;
+    let beam = request.beam.unwrap_or(tinyasr::DEFAULT_BEAM).clamp(1, 16);
+    let session = Session::new(
+        models,
+        language,
+        AsrOptions {
+            beam,
+            ..Default::default()
+        },
+    )
+    .map_err(WorkerError::InvalidInput)?;
+    *stream = Some(session);
+    Ok(Vec::new())
+}
+
+fn stream_push(
+    request: &Request,
+    stream: &mut Option<Session<'_>>,
+) -> Result<Vec<StreamEvent>, WorkerError> {
+    let encoded = request
+        .pcm16
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| WorkerError::InvalidInput("stream_push requires pcm16 audio".into()))?;
+    let pcm = decode_pcm16(encoded).map_err(WorkerError::InvalidInput)?;
+    let session = stream
+        .as_mut()
+        .ok_or_else(|| WorkerError::InvalidInput("no active streaming session".into()))?;
+    Ok(events_message(session.push(&pcm)))
+}
+
+fn stream_finish(stream: &mut Option<Session<'_>>) -> Result<Vec<StreamEvent>, WorkerError> {
+    let mut session = stream
+        .take()
+        .ok_or_else(|| WorkerError::InvalidInput("no active streaming session".into()))?;
+    Ok(events_message(session.finish()))
+}
+
 fn transcribe(models: &Models, request: &Request) -> Result<ResultMessage, WorkerError> {
     let id = request
         .id
@@ -279,6 +428,7 @@ fn run() -> Result<(), String> {
         },
     )?;
 
+    let mut stream: Option<Session<'_>> = None;
     for line in stdin.lock().lines() {
         let line = line.map_err(|error| format!("cannot read request: {error}"))?;
         if line.trim().is_empty() {
@@ -317,6 +467,56 @@ fn run() -> Result<(), String> {
                     )?;
                 }
             },
+            "stream_start" | "stream_push" | "stream_finish" | "stream_cancel" => {
+                let id = match request_id(&request) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        let (message, code) = error.parts();
+                        emit(
+                            &mut out,
+                            &ErrorMessage {
+                                kind: "error",
+                                id: request.id.clone(),
+                                code,
+                                message,
+                            },
+                        )?;
+                        continue;
+                    }
+                };
+                let result = match request.command.as_str() {
+                    "stream_start" => stream_start(&models, &request, &mut stream),
+                    "stream_push" => stream_push(&request, &mut stream),
+                    "stream_finish" => stream_finish(&mut stream),
+                    "stream_cancel" => {
+                        stream = None;
+                        Ok(Vec::new())
+                    }
+                    _ => unreachable!(),
+                };
+                match result {
+                    Ok(events) => emit(
+                        &mut out,
+                        &EventsMessage {
+                            kind: "events",
+                            id,
+                            events,
+                        },
+                    )?,
+                    Err(error) => {
+                        let (message, code) = error.parts();
+                        emit(
+                            &mut out,
+                            &ErrorMessage {
+                                kind: "error",
+                                id: Some(id),
+                                code,
+                                message,
+                            },
+                        )?;
+                    }
+                }
+            }
             other => emit(
                 &mut out,
                 &ErrorMessage {

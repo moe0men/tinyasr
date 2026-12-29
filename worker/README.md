@@ -5,9 +5,9 @@ TinyASR Rust library to the DeepSeek Harness speech-to-text provider.
 
 It loads one `.tzf` recognizer, its Silero VAD model, and an optional `tinypar`
 model once. It then reads JSON-lines requests from stdin and writes JSON-lines
-responses to stdout. Each transcription request contains a complete canonical
-16 kHz mono PCM16 WAV recording and one language code. The worker uses the
-upstream `Transcription` (full-context, finished-recording) API.
+responses to stdout. The batch command contains a complete canonical 16 kHz
+mono PCM16 WAV recording. The streaming commands accept raw PCM16 chunks and
+use TinyASR's `Session` API for partial and committed words.
 
 ## Build
 
@@ -36,7 +36,7 @@ tinyasr-worker --model en-ru-uk.tzf --vad silero_vad.onnx --para tinypar.tpar --
 The process prints one readiness object on stdout:
 
 ```json
-{"type":"ready","protocol":1,"workerVersion":"0.1.0","tinyasrVersion":10,"languages":["en","ru","uk"]}
+{"type":"ready","protocol":2,"workerVersion":"0.2.0","tinyasrVersion":10,"languages":["en","ru","uk"]}
 ```
 
 See [PROTOCOL.md](PROTOCOL.md) for the request and response format. Diagnostics
@@ -50,6 +50,5 @@ and publishes it as a GitHub Release. The workflow is
 `.github/workflows/release-worker.yml`. Release assets are the raw executable,
 the upstream Apache-2.0 license, this fork's notice, and `SHA256SUMS.txt`.
 
-The current release is deliberately batch-only. The protocol is versioned so a
-future streaming mode can add TinyASR `Session` events without changing the
-provider's installation or download path.
+Protocol version 2 adds `stream_start`, `stream_push`, `stream_finish`, and
+`stream_cancel` while retaining the complete-recording `transcribe` command.
